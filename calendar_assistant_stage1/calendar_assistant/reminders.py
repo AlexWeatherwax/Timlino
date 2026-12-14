@@ -17,6 +17,7 @@ from .google_calendar import GoogleCalendarClient
 from .local_calendar import LocalCalendar
 from .planning import daily_plan
 from .state import AssistantState
+from .tasks import Tasks
 
 LOGGER = logging.getLogger(__name__)
 
@@ -79,6 +80,15 @@ class Reminders:
             self.state.prune(local)
             self.last_cleanup = day
 
+        tasks = Tasks(self.state)
+        tasks.materialize(day, local)
+        evening_key = f"task-review:{day}"
+        if (due_today(local, time(20), grace_minutes=60) and tasks.evening_enabled()
+                and not self.state.was_sent(evening_key) and tasks.opened(through=day, limit=1)):
+            await self.send_once(bot, evening_key, "Остались дела на сегодня или раньше. Разобрать список?",
+                                 local, InlineKeyboardMarkup([[
+                                     InlineKeyboardButton("Открыть список", callback_data="todo:list")
+                                 ]]))
         morning_key = f"morning:{day}"
         morning = (self.settings.morning_time is not None
                    and due_today(local, self.settings.morning_time, grace_minutes=60)
@@ -101,7 +111,10 @@ class Reminders:
             return
         current = (now or datetime.now(tz)).astimezone(UTC)
         if morning:
-            text = "Доброе утро! ☀️\n\n" + daily_plan(events, day, local, self.settings)
+            task_plan = tasks.plan(day, day)
+            text = "Доброе утро! ☀️\n\n" + (
+                task_plan + "\n\n" if task_plan else ""
+            ) + daily_plan(events, day, local, self.settings)
             await self.send_once(bot, morning_key, text, local)
         if lead:
             for event in events:

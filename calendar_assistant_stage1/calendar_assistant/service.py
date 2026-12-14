@@ -25,6 +25,7 @@ from .local_calendar import LocalCalendar
 from .local_chat import IMPORT_HELP, export_calendar, list_events, local_button, receive_calendar
 from .reminders import Reminders
 from .state import AssistantState
+from .tasks import TaskChat
 from .tickets import TICKET_GUIDE, Tickets
 from .web_auth import WebAuth
 
@@ -96,7 +97,10 @@ class AssistantService:
             await application.bot.set_my_commands([
                 BotCommand("today", "План на сегодня"),
                 BotCommand("tomorrow", "План на завтра"),
-                BotCommand("add", "Добавить дело"),
+                BotCommand("add", "Добавить событие в календарь"),
+                BotCommand("task", "Добавить дело без времени"),
+                BotCommand("tasks", "Мои дела без времени"),
+                BotCommand("taskweekly", "Мои еженедельные дела"),
                 BotCommand("tickets", "Мои билеты"),
                 BotCommand("ticket", "Добавить билет"),
                 BotCommand("help", "Все команды и настройки"),
@@ -125,7 +129,7 @@ class AssistantService:
     def register(self, application: Application) -> None:
         application.add_handler(CommandHandler(
             ["start", "help", "connect", "disconnect", "timezone", "ticket", "tickets",
-             "today", "tomorrow", "add", "plan", "import", "export", "events", "stop", "forget"], self.handle,
+             "today", "tomorrow", "add", "plan", "import", "export", "events", "stop", "forget", "task", "tasks", "taskreview", "taskweekly"], self.handle,
         ))
         application.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VOICE | (filters.TEXT & ~filters.COMMAND),
                                                self.handle))
@@ -274,7 +278,7 @@ class AssistantService:
                 await reply(message, "В твоём списке этот билет отсутствует. Открыть список — /tickets.")
         elif cmd == "/forget":
             wallet.state.forget()
-            await reply(message, "Забыл предыдущий разговор. События и билеты сохранены.")
+            await reply(message, "Забыл предыдущий разговор. События, дела и билеты сохранены.")
         elif cmd == "/connect":
             await self.connection_command(message, uid, settings)
         elif cmd == "/stop":
@@ -297,6 +301,8 @@ class AssistantService:
                         "Вернуться к расписанию бота можно через /start.")
         elif cmd == "/timezone":
             await self.timezone_command(message, settings, connected, argument)
+        elif cmd in {"/task", "/tasks", "/taskreview", "/taskweekly"}:
+            await TaskChat(wallet.state).command(message, cmd, argument)
         elif cmd == "/ticket" and argument:
             await wallet.receive(message, argument)
         elif cmd == "/ticket":
@@ -355,7 +361,7 @@ class AssistantService:
                             "Потом можно просто сказать «Давай на час позже».\n\n"
                             "Билеты принимаю фотографией, файлом или текстом. "
                             "Перед записью в календарь покажу детали.\n\n"
-                            "/today — план на день · /tickets — мои билеты · /help — команды")
+                            "/today — план на день · /tasks — дела без времени · /tickets — билеты · /help — команды")
             elif cmd == "/help":
                 await agenda.help(update, context)
             elif cmd == "/today":
@@ -375,6 +381,9 @@ class AssistantService:
             await self.session(wallet.settings).agenda.decision(update, context)
             return
         await query.answer()
+        if data.startswith("todo:"):
+            await TaskChat(wallet.state).button(message, data)
+            return
         if re.fullmatch(r"(?:apply|skip):[a-f0-9]{16}|pick:[a-f0-9]{16}:\d{1,2}", data):
             if connected or local:
                 await action_button(message, data, self.session(wallet.settings).agenda, wallet)

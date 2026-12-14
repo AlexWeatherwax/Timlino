@@ -1,5 +1,6 @@
 """Установить автозапуск Тимлино и локальной Ollama для текущего пользователя macOS."""
 
+import fcntl
 import json
 import os
 import plistlib
@@ -49,6 +50,30 @@ def stop_standalone(name, expected):
     raise RuntimeError(f"Процесс {name} ещё завершает работу.")
 
 
+def check_location(label, log_name):
+    """После переноса разрешаем заменить только старую службу этого проекта."""
+    path = AGENTS / f"{label}.plist"
+    if not path.is_file():
+        return
+    config = plistlib.loads(path.read_bytes())
+    previous = Path(config.get("WorkingDirectory", ""))
+    if previous == PROJECT:
+        return
+    # launchd может заново создать пустую папку со старым логом.
+    old_log = str(previous / "secrets" / log_name)
+    moved = (
+        previous.is_absolute() and previous.name == PROJECT.name
+        and config.get("Label") == label
+        and config.get("StandardOutPath") == old_log
+        and config.get("StandardErrorPath") == old_log
+        and not (previous / "calendar_assistant" / "bot.py").exists()
+        and not (previous / ".env").exists()
+        and not (previous / "secrets" / "assistant.sqlite3").exists()
+    )
+    if not moved:
+        raise RuntimeError(f"Служба {label} уже настроена для другой папки.")
+
+
 def agent(label, arguments, log_name, environment):
     path = AGENTS / f"{label}.plist"
     config = {
@@ -60,8 +85,6 @@ def agent(label, arguments, log_name, environment):
     service = f"{DOMAIN}/{label}"
     if path.exists():
         existing = plistlib.loads(path.read_bytes())
-        if existing.get("WorkingDirectory") != str(PROJECT):
-            raise RuntimeError(f"Служба {label} уже настроена для другой папки.")
         loaded = launchctl("print", service, check=False)
         if existing == config and loaded.returncode == 0:
             if "state = running" in loaded.stdout:
@@ -107,6 +130,18 @@ def main():
     os.umask(0o077)
     PRIVATE.mkdir(exist_ok=True, mode=0o700)
     AGENTS.mkdir(parents=True, exist_ok=True)
+    with (PRIVATE / "restart.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Тимлино уже запускается. Дождись результата в первом окне.")
+            return
+        start_services()
+
+
+def start_services():
+    check_location(BOT_LABEL, "bot.log")
+    check_location(MODEL_LABEL, "ollama.log")
     python = PROJECT / ".venv/bin/python"
     ollama = shutil.which("ollama")
     if not python.is_file() or not ollama:
@@ -133,12 +168,14 @@ def main():
             return False
 
     # При наличии независимого сервиса Ollama используем его как есть.
+    print("Проверяю локальную модель…")
     own_model = launchctl("print", f"{DOMAIN}/{MODEL_LABEL}", check=False).returncode == 0
     if not model_ready() or (PRIVATE / "ollama.pid").exists() or own_model:
         stop_standalone("ollama", "ollama serve")
         agent(MODEL_LABEL, [ollama, "serve"], "ollama.log",
               {"OLLAMA_HOST": "127.0.0.1:11434", "OLLAMA_NO_CLOUD": "1", "OLLAMA_MAX_LOADED_MODELS": "1"})
     wait_ready(model_ready, "Ollama")
+    print("Запускаю бота и проверяю подключение к Telegram…")
     log = PRIVATE / "bot.log"
     offset = log.stat().st_size if log.exists() else 0
     stop_standalone("bot", " -m calendar_assistant.bot")
@@ -152,11 +189,16 @@ def main():
             return False
         with log.open("rb") as stream:
             stream.seek(offset)
-            return b"Application started" in stream.read()
+            if b"Application started" not in stream.read():
+                return False
+        return "state = running" in launchctl("print", f"{DOMAIN}/{BOT_LABEL}", check=False).stdout
 
     wait_ready(bot_ready, "Telegram")
-    print("Telegram и локальная модель работают. Автозапуск после входа в macOS включён.")
+    print("Тимлино запущен. Подключение к Telegram установлено. Можно закрыть окно.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"Не удалось запустить Тимлино. {exc}")

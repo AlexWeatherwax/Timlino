@@ -130,6 +130,15 @@ async def respond(message, agenda, wallet, ai, voice_slots):
     focus = direct or dialog.get("focus", {})
     if direct and direct.get("id") != dialog.get("focus", {}).get("id"):
         pending = {}
+    if not pending and not message.reply_to_message and not getattr(message, "forward_origin", None):
+        from .tasks import TASK_LIST, TASK_TEXT, TaskChat
+
+        if TASK_LIST.fullmatch(text):
+            await TaskChat(state).listing(message)
+            return
+        if task := TASK_TEXT.fullmatch(text):
+            await TaskChat(state).command(message, "/task", task[1])
+            return
     context = {} if NEW_TICKET.match(text) else model_context(state, focus, pending)
     result = await ai.interpret(text, now, context)
     if message.reply_to_message and YES.fullmatch(text):

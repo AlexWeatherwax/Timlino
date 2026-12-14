@@ -77,7 +77,7 @@ class CalendarHandlers:
                     "/add — добавить дело\n/ticket — как добавить билет\n/tickets — мои билеты\n"
                     f"{source}/connect и /disconnect — подключение календаря\n"
                     "/timezone — часовой пояс\n/stop — приостановить напоминания\n"
-                    "/start — возобновить их\n/forget — забыть контекст диалога\n\n"
+                    "/start — возобновить их\n/forget — забыть контекст диалога\n/task — добавить дело без времени · /tasks — список\n/taskweekly — еженедельные дела\n/taskreview — вечерний разбор\n\n"
                     f"Утренний план — {morning}\nНапоминания — {lead}\nЧасовой пояс — {schedule.timezone.key}")
 
     async def today(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -106,10 +106,13 @@ class CalendarHandlers:
             return
 
         plan = daily_plan(events, target, datetime.now(self.settings.timezone), self.settings)
-        sent = await reply(message, plan)
+        from .tasks import Tasks
+
+        task_plan = Tasks(self.state).plan(target, datetime.now(self.settings.timezone).date())
+        sent = await reply(message, task_plan + "\n\n" + plan if task_plan else plan)
         self.state.clear_pending()
         ref = {"kind": "day", "day": target.isoformat()}
-        if len(events) == 1:
+        if len(events) == 1 and not task_plan:
             ref.update(kind="event", id=events[0].id, title=events[0].title)
         self.state.bind(ref, sent)
         return plan

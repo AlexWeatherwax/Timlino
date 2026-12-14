@@ -1,0 +1,898 @@
+diff --git a/calendar_assistant_stage1/README.md b/calendar_assistant_stage1/README.md
+index ac3fb08..54281ea 100644
+--- a/calendar_assistant_stage1/README.md
++++ b/calendar_assistant_stage1/README.md
+@@ -6,6 +6,14 @@
+ 
+ Тимлино разбирает обычные сообщения и голосовые по-русски сразу в личном чате. Можно начать с «Перенеси стоматолога на пятницу», а затем уточнить «Давай всё-таки на час позже». Когда подходит несколько записей, нажми нужную кнопку или скажи «вторую». Ещё можно ответить прямо на сообщение с записью. Перед сохранением сравни старый и новый варианты и нажми кнопку или напиши «да». Чтобы отказаться, напиши «нет».
+ 
++## Дела без времени
++
++- `/task купить лампу` добавляет дело без даты; `/task завтра отправить смету` добавляет дело на завтра, не занимая время в календаре. Поддерживаются «сегодня», «завтра», «послезавтра» и дата `ГГГГ-ММ-ДД` в начале команды. Можно написать «Запиши в список дел купить лампу».
++- `/task уборка кухни по понедельникам` добавляет еженедельное дело. В день повтора оно появится в списке и утреннем плане. «Готово» и перенос меняют только отдельное дело, а не весь повтор. Кнопка «Удалить» в `/tasks` убирает только одно дело. В `/taskweekly` можно остановить новые повторения, сохранив предыдущие, или удалить всю серию вместе с её делами. Удаление запрашивает подтверждение. После долгого простоя бот не создаёт пачку пропущенных дел, а добавляет только последнее наступившее повторение.
++- `/tasks` показывает открытые дела. Кнопками можно отметить готовое или перенести его на сегодня или завтра. Утром и в `/today` видно до трёх дел на сегодня или на более раннюю дату. Дела без даты остаются в списке.
++- `/taskreview вкл` включает вечернее предложение разобрать старые дела в 20:00 по твоему часовому поясу, если напоминания активны. `/taskreview выкл` отключает его. Тимлино ничего не переносит без нажатия кнопки.
++- Дела не синхронизируются с Google Календарём и не попадают в экспорт `.ics`. `/forget` очищает контекст, но не удаляет дела; кнопка «Готово» убирает дело из открытого списка, не удаляя запись.
++
+ ## Если тебя пригласили в бот
+ 
+ 1. Открой бота в Telegram и нажми **Старт** в личном чате. Можно пригласить другого человека той же ссылкой. Каждый получит своё расписание и список билетов.
+diff --git a/calendar_assistant_stage1/calendar_assistant/agenda.py b/calendar_assistant_stage1/calendar_assistant/agenda.py
+index c761f31..ed349e6 100644
+--- a/calendar_assistant_stage1/calendar_assistant/agenda.py
++++ b/calendar_assistant_stage1/calendar_assistant/agenda.py
+@@ -77,7 +77,7 @@ class CalendarHandlers:
+                     "/add — добавить дело\n/ticket — как добавить билет\n/tickets — мои билеты\n"
+                     f"{source}/connect и /disconnect — подключение календаря\n"
+                     "/timezone — часовой пояс\n/stop — приостановить напоминания\n"
+-                    "/start — возобновить их\n/forget — забыть контекст диалога\n\n"
++                    "/start — возобновить их\n/forget — забыть контекст диалога\n/task — добавить дело без времени · /tasks — список\n/taskweekly — еженедельные дела\n/taskreview — вечерний разбор\n\n"
+                     f"Утренний план — {morning}\nНапоминания — {lead}\nЧасовой пояс — {schedule.timezone.key}")
+ 
+     async def today(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+@@ -106,10 +106,13 @@ class CalendarHandlers:
+             return
+ 
+         plan = daily_plan(events, target, datetime.now(self.settings.timezone), self.settings)
+-        sent = await reply(message, plan)
++        from .tasks import Tasks
++
++        task_plan = Tasks(self.state).plan(target, datetime.now(self.settings.timezone).date())
++        sent = await reply(message, task_plan + "\n\n" + plan if task_plan else plan)
+         self.state.clear_pending()
+         ref = {"kind": "day", "day": target.isoformat()}
+-        if len(events) == 1:
++        if len(events) == 1 and not task_plan:
+             ref.update(kind="event", id=events[0].id, title=events[0].title)
+         self.state.bind(ref, sent)
+         return plan
+diff --git a/calendar_assistant_stage1/calendar_assistant/conversation.py b/calendar_assistant_stage1/calendar_assistant/conversation.py
+index ab4b2a8..b5a011b 100644
+--- a/calendar_assistant_stage1/calendar_assistant/conversation.py
++++ b/calendar_assistant_stage1/calendar_assistant/conversation.py
+@@ -130,6 +130,15 @@ async def respond(message, agenda, wallet, ai, voice_slots):
+     focus = direct or dialog.get("focus", {})
+     if direct and direct.get("id") != dialog.get("focus", {}).get("id"):
+         pending = {}
++    if not pending and not message.reply_to_message and not getattr(message, "forward_origin", None):
++        from .tasks import TASK_LIST, TASK_TEXT, TaskChat
++
++        if TASK_LIST.fullmatch(text):
++            await TaskChat(state).listing(message)
++            return
++        if task := TASK_TEXT.fullmatch(text):
++            await TaskChat(state).command(message, "/task", task[1])
++            return
+     context = {} if NEW_TICKET.match(text) else model_context(state, focus, pending)
+     result = await ai.interpret(text, now, context)
+     if message.reply_to_message and YES.fullmatch(text):
+diff --git a/calendar_assistant_stage1/calendar_assistant/reminders.py b/calendar_assistant_stage1/calendar_assistant/reminders.py
+index dc863e6..1369e54 100644
+--- a/calendar_assistant_stage1/calendar_assistant/reminders.py
++++ b/calendar_assistant_stage1/calendar_assistant/reminders.py
+@@ -17,6 +17,7 @@ from .google_calendar import GoogleCalendarClient
+ from .local_calendar import LocalCalendar
+ from .planning import daily_plan
+ from .state import AssistantState
++from .tasks import Tasks
+ 
+ LOGGER = logging.getLogger(__name__)
+ 
+@@ -79,6 +80,15 @@ class Reminders:
+             self.state.prune(local)
+             self.last_cleanup = day
+ 
++        tasks = Tasks(self.state)
++        tasks.materialize(day, local)
++        evening_key = f"task-review:{day}"
++        if (due_today(local, time(20), grace_minutes=60) and tasks.evening_enabled()
++                and not self.state.was_sent(evening_key) and tasks.opened(through=day, limit=1)):
++            await self.send_once(bot, evening_key, "Остались дела на сегодня или раньше. Разобрать список?",
++                                 local, InlineKeyboardMarkup([[
++                                     InlineKeyboardButton("Открыть список", callback_data="todo:list")
++                                 ]]))
+         morning_key = f"morning:{day}"
+         morning = (self.settings.morning_time is not None
+                    and due_today(local, self.settings.morning_time, grace_minutes=60)
+@@ -101,7 +111,10 @@ class Reminders:
+             return
+         current = (now or datetime.now(tz)).astimezone(UTC)
+         if morning:
+-            text = "Доброе утро! ☀️\n\n" + daily_plan(events, day, local, self.settings)
++            task_plan = tasks.plan(day, day)
++            text = "Доброе утро! ☀️\n\n" + (
++                task_plan + "\n\n" if task_plan else ""
++            ) + daily_plan(events, day, local, self.settings)
+             await self.send_once(bot, morning_key, text, local)
+         if lead:
+             for event in events:
+diff --git a/calendar_assistant_stage1/calendar_assistant/service.py b/calendar_assistant_stage1/calendar_assistant/service.py
+index 7fd24b4..ac0fcbb 100644
+--- a/calendar_assistant_stage1/calendar_assistant/service.py
++++ b/calendar_assistant_stage1/calendar_assistant/service.py
+@@ -25,6 +25,7 @@ from .local_calendar import LocalCalendar
+ from .local_chat import IMPORT_HELP, export_calendar, list_events, local_button, receive_calendar
+ from .reminders import Reminders
+ from .state import AssistantState
++from .tasks import TaskChat
+ from .tickets import TICKET_GUIDE, Tickets
+ from .web_auth import WebAuth
+ 
+@@ -96,7 +97,10 @@ class AssistantService:
+             await application.bot.set_my_commands([
+                 BotCommand("today", "План на сегодня"),
+                 BotCommand("tomorrow", "План на завтра"),
+-                BotCommand("add", "Добавить дело"),
++                BotCommand("add", "Добавить событие в календарь"),
++                BotCommand("task", "Добавить дело без времени"),
++                BotCommand("tasks", "Мои дела без времени"),
++                BotCommand("taskweekly", "Мои еженедельные дела"),
+                 BotCommand("tickets", "Мои билеты"),
+                 BotCommand("ticket", "Добавить билет"),
+                 BotCommand("help", "Все команды и настройки"),
+@@ -125,7 +129,7 @@ class AssistantService:
+     def register(self, application: Application) -> None:
+         application.add_handler(CommandHandler(
+             ["start", "help", "connect", "disconnect", "timezone", "ticket", "tickets",
+-             "today", "tomorrow", "add", "plan", "import", "export", "events", "stop", "forget"], self.handle,
++             "today", "tomorrow", "add", "plan", "import", "export", "events", "stop", "forget", "task", "tasks", "taskreview", "taskweekly"], self.handle,
+         ))
+         application.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VOICE | (filters.TEXT & ~filters.COMMAND),
+                                                self.handle))
+@@ -274,7 +278,7 @@ class AssistantService:
+                 await reply(message, "В твоём списке этот билет отсутствует. Открыть список — /tickets.")
+         elif cmd == "/forget":
+             wallet.state.forget()
+-            await reply(message, "Забыл предыдущий разговор. События и билеты сохранены.")
++            await reply(message, "Забыл предыдущий разговор. События, дела и билеты сохранены.")
+         elif cmd == "/connect":
+             await self.connection_command(message, uid, settings)
+         elif cmd == "/stop":
+@@ -297,6 +301,8 @@ class AssistantService:
+                         "Вернуться к расписанию бота можно через /start.")
+         elif cmd == "/timezone":
+             await self.timezone_command(message, settings, connected, argument)
++        elif cmd in {"/task", "/tasks", "/taskreview", "/taskweekly"}:
++            await TaskChat(wallet.state).command(message, cmd, argument)
+         elif cmd == "/ticket" and argument:
+             await wallet.receive(message, argument)
+         elif cmd == "/ticket":
+@@ -355,7 +361,7 @@ class AssistantService:
+                             "Потом можно просто сказать «Давай на час позже».\n\n"
+                             "Билеты принимаю фотографией, файлом или текстом. "
+                             "Перед записью в календарь покажу детали.\n\n"
+-                            "/today — план на день · /tickets — мои билеты · /help — команды")
++                            "/today — план на день · /tasks — дела без времени · /tickets — билеты · /help — команды")
+             elif cmd == "/help":
+                 await agenda.help(update, context)
+             elif cmd == "/today":
+@@ -375,6 +381,9 @@ class AssistantService:
+             await self.session(wallet.settings).agenda.decision(update, context)
+             return
+         await query.answer()
++        if data.startswith("todo:"):
++            await TaskChat(wallet.state).button(message, data)
++            return
+         if re.fullmatch(r"(?:apply|skip):[a-f0-9]{16}|pick:[a-f0-9]{16}:\d{1,2}", data):
+             if connected or local:
+                 await action_button(message, data, self.session(wallet.settings).agenda, wallet)
+diff --git a/calendar_assistant_stage1/calendar_assistant/state.py b/calendar_assistant_stage1/calendar_assistant/state.py
+index e33339f..14b7208 100644
+--- a/calendar_assistant_stage1/calendar_assistant/state.py
++++ b/calendar_assistant_stage1/calendar_assistant/state.py
+@@ -32,6 +32,24 @@ class AssistantState:
+                     scope TEXT NOT NULL, key TEXT NOT NULL, sent_at INTEGER NOT NULL,
+                     PRIMARY KEY (scope, key)
+                 );
++                CREATE TABLE IF NOT EXISTS untimed_tasks (
++                    user_id INTEGER NOT NULL, id TEXT NOT NULL, message_id INTEGER NOT NULL,
++                    title TEXT NOT NULL, day TEXT, created_at INTEGER NOT NULL, done_at INTEGER,
++                    revision INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id,id), UNIQUE(user_id,message_id)
++                );
++                CREATE INDEX IF NOT EXISTS untimed_tasks_open ON untimed_tasks(user_id,done_at,day);
++                CREATE TABLE IF NOT EXISTS untimed_task_review (user_id INTEGER PRIMARY KEY);
++                CREATE TABLE IF NOT EXISTS weekly_task_rules (
++                    user_id INTEGER NOT NULL, id TEXT NOT NULL, message_id INTEGER NOT NULL,
++                    title TEXT NOT NULL, weekday INTEGER NOT NULL CHECK(weekday BETWEEN 0 AND 6),
++                    first_day TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
++                    PRIMARY KEY(user_id,id), UNIQUE(user_id,message_id)
++                );
++                CREATE TABLE IF NOT EXISTS weekly_task_occurrences (
++                    occurrence_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
++                    rule_id TEXT NOT NULL, scheduled_day TEXT NOT NULL,
++                    UNIQUE(user_id,rule_id,scheduled_day)
++                );
+                 CREATE TABLE IF NOT EXISTS profiles (
+                     user_id INTEGER PRIMARY KEY, connected INTEGER NOT NULL, zone TEXT
+                 );
+@@ -185,20 +203,24 @@ class AssistantState:
+         with self.db as db:
+             db.execute("DELETE FROM drafts WHERE scope=? AND id=?", (self.scope, event_id))
+ 
++    def _delivery_scope(self, key: str) -> str:
++        return f"untimed:{self.settings.owner_telegram_id}" if key.startswith("task-review:") else self.scope
++
+     def was_sent(self, key: str) -> bool:
+         return self.db.execute("SELECT 1 FROM deliveries WHERE scope=? AND key=?",
+-                               (self.scope, key)).fetchone() is not None
++                               (self._delivery_scope(key), key)).fetchone() is not None
+ 
+     def mark_sent(self, key: str, now: datetime) -> None:
+         with self.db as db:
+             db.execute("INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?)",
+-                       (self.scope, key, int(now.timestamp())))
++                       (self._delivery_scope(key), key, int(now.timestamp())))
+ 
+     def prune(self, now: datetime) -> None:
+         cutoff = int((now - timedelta(days=7)).timestamp())
+         with self.db as db:
+             db.execute("DELETE FROM drafts WHERE scope=? AND end_at < ?", (self.scope, cutoff))
+-            db.execute("DELETE FROM deliveries WHERE scope=? AND sent_at < ?", (self.scope, cutoff))
++            db.execute("DELETE FROM deliveries WHERE scope IN (?, ?) AND sent_at < ?",
++                       (self.scope, self._delivery_scope("task-review:"), cutoff))
+ 
+     def close(self) -> None:
+         if self._connection is not None:
+diff --git a/calendar_assistant_stage1/calendar_assistant/tasks.py b/calendar_assistant_stage1/calendar_assistant/tasks.py
+new file mode 100644
+index 0000000..b9cf1a0
+--- /dev/null
++++ b/calendar_assistant_stage1/calendar_assistant/tasks.py
+@@ -0,0 +1,412 @@
++"""Личный список дел без времени, независимо от календаря."""
++import re
++from dataclasses import dataclass
++from datetime import date, datetime, timedelta
++from uuid import uuid4
++
++from telegram import InlineKeyboardButton, InlineKeyboardMarkup
++
++HELP = "Добавить дело: /task купить лампу или /task завтра отправить смету. Список: /tasks."
++WEEKLY_HELP = "Пример: /task уборка кухни по понедельникам. Список повторов — /taskweekly."
++_WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
++_EVERY = ("каждый понедельник", "каждый вторник", "каждую среду", "каждый четверг",
++          "каждую пятницу", "каждую субботу", "каждое воскресенье")
++_ON = ("по понедельникам", "по вторникам", "по средам", "по четвергам",
++       "по пятницам", "по субботам", "по воскресеньям")
++_SCHEDULES = {p: i for terms in (_ON, _EVERY) for i, p in enumerate(terms)}
++_WEEKLY = re.compile(r"(.+?)\s+(" + "|".join(map(re.escape, _SCHEDULES)) + r")[.!]?", re.I)
++_WEEKLY_PREFIX = re.compile(r"(" + "|".join(map(re.escape, _SCHEDULES)) + r")[,:]?\s+(.+)", re.I)
++TITLE_LIMIT = 240
++PAGE_SIZE = 8
++TASK_TEXT = re.compile(r"(?:задача\s*[:—-]|(?:запиши|добавь) в список дел\b\s*[:—-]?)\s*(.+)", re.I)
++TASK_LIST = re.compile(r"(?:покажи\s+)?(?:мой\s+)?список дел[.!?]?", re.I)
++_WORDS = {"сегодня": 0, "завтра": 1, "послезавтра": 2}
++_TIME = re.compile(r"\b\d{1,2}:\d{2}\b|\bв\s+\d{1,2}(?!\d)|\bна\s+\d*\s*(?:час(?:а|ов)?|минут[уы]?)\b", re.I)
++
++
++@dataclass(frozen=True)
++class Task:
++    id: str
++    title: str
++    day: date | None
++    revision: int
++
++
++class Tasks:
++    def __init__(self, state):
++        self.state = state
++        self.uid = state.settings.owner_telegram_id
++        if self.uid is None:
++            raise ValueError("Для списка дел нужен участник.")
++
++    @staticmethod
++    def _row(row):
++        return Task(row[0], row[1], date.fromisoformat(row[2]) if row[2] else None, row[3])
++
++    def add(self, title, day, message_id, now):
++        with self.state.db as db:
++            changed = db.execute(
++                "INSERT INTO untimed_tasks(user_id,id,message_id,title,day,created_at) VALUES (?,?,?,?,?,?) "
++                "ON CONFLICT(user_id,message_id) DO NOTHING",
++                (self.uid, uuid4().hex, message_id, title, day.isoformat() if day else None, int(now.timestamp())),
++            ).rowcount
++        return bool(changed)
++
++    def add_weekly(self, title, weekday, message_id, today):
++        first = today + timedelta(days=(weekday - today.weekday()) % 7)
++        with self.state.db as db:
++            changed = db.execute(
++                "INSERT INTO weekly_task_rules(user_id,id,message_id,title,weekday,first_day) VALUES (?,?,?,?,?,?) "
++                "ON CONFLICT(user_id,message_id) DO NOTHING",
++                (self.uid, uuid4().hex, message_id, title, weekday, first.isoformat()),
++            ).rowcount
++        return bool(changed)
++
++    def weekly(self, limit=PAGE_SIZE, offset=0):
++        return self.state.db.execute(
++            "SELECT id,title,weekday,active FROM weekly_task_rules WHERE user_id=? AND active>=0 "
++            "ORDER BY active DESC,weekday,message_id LIMIT ? OFFSET ?", (self.uid, limit, offset)
++        ).fetchall()
++
++    def stop_weekly(self, ident):
++        with self.state.db as db:
++            return bool(db.execute(
++                "UPDATE weekly_task_rules SET active=0 WHERE user_id=? AND id=? AND active=1",
++                (self.uid, ident),
++            ).rowcount)
++
++    def rule_title(self, ident):
++        row = self.state.db.execute(
++            "SELECT title FROM weekly_task_rules WHERE user_id=? AND id=? AND active>=0",
++            (self.uid, ident),
++        ).fetchone()
++        return row[0] if row else None
++
++    def delete_weekly(self, ident):
++        with self.state.db as db:
++            changed = db.execute(
++                "UPDATE weekly_task_rules SET active=-1, title='', first_day='', weekday=0 "
++                "WHERE user_id=? AND id=? AND active>=0", (self.uid, ident)
++            ).rowcount
++            if not changed:
++                return False
++            db.execute(
++                "DELETE FROM untimed_tasks WHERE user_id=? AND message_id IN ("
++                "SELECT -occurrence_id FROM weekly_task_occurrences WHERE user_id=? AND rule_id=?)",
++                (self.uid, self.uid, ident),
++            )
++            db.execute("DELETE FROM weekly_task_occurrences WHERE user_id=? AND rule_id=?", (self.uid, ident))
++            return True
++
++    def open_title(self, ident, revision):
++        row = self.state.db.execute(
++            "SELECT title FROM untimed_tasks WHERE user_id=? AND id=? AND revision=? AND done_at IS NULL",
++            (self.uid, ident, revision),
++        ).fetchone()
++        return row[0] if row else None
++
++    def delete_one(self, ident, revision, now):
++        # Keep only a replay marker. A weekly occurrence must not reappear after deletion.
++        with self.state.db as db:
++            return bool(db.execute(
++                "UPDATE untimed_tasks SET title='',day=NULL,created_at=0,done_at=?,revision=revision+1 "
++                "WHERE user_id=? AND id=? AND revision=? AND done_at IS NULL",
++                (int(now.timestamp()), self.uid, ident, revision),
++            ).rowcount)
++
++    def materialize(self, today, now):
++        """Generate the most recent due occurrence; never fill weeks missed offline."""
++        db = self.state.db
++        rows = db.execute(
++            "SELECT id,title,weekday,first_day FROM weekly_task_rules WHERE user_id=? AND active=1 AND first_day<=?",
++            (self.uid, today.isoformat()),
++        ).fetchall()
++        for ident, title, weekday, first_day in rows:
++            scheduled = (today - timedelta(days=(today.weekday() - weekday) % 7)).isoformat()
++            if scheduled < first_day:
++                continue
++            if db.execute(
++                "SELECT 1 FROM weekly_task_occurrences WHERE user_id=? AND rule_id=? AND scheduled_day=?",
++                (self.uid, ident, scheduled),
++            ).fetchone():
++                continue
++            with db:
++                occurrence = db.execute(
++                    "INSERT INTO weekly_task_occurrences(user_id,rule_id,scheduled_day) "
++                    "SELECT user_id,id,? FROM weekly_task_rules WHERE user_id=? AND id=? AND active=1 "
++                    "ON CONFLICT(user_id,rule_id,scheduled_day) DO NOTHING",
++                    (scheduled, self.uid, ident),
++                )
++                if occurrence.rowcount:
++                    # Telegram IDs are positive; negative IDs represent generated occurrences.
++                    db.execute(
++                        "INSERT INTO untimed_tasks(user_id,id,message_id,title,day,created_at) VALUES (?,?,?,?,?,?)",
++                        (self.uid, uuid4().hex, -occurrence.lastrowid, title, scheduled, int(now.timestamp())),
++                    )
++
++    def opened(self, *, through=None, exact=None, limit=PAGE_SIZE, offset=0):
++        conditions = ["user_id=?", "done_at IS NULL"]
++        args = [self.uid]
++        if through is not None:
++            conditions.append("day<=?")
++            args.append(through.isoformat())
++        if exact is not None:
++            conditions.append("day=?")
++            args.append(exact.isoformat())
++        rows = self.state.db.execute(
++            "SELECT id,title,day,revision FROM untimed_tasks WHERE " + " AND ".join(conditions) +
++            " ORDER BY day IS NULL,day,created_at,message_id,id LIMIT ? OFFSET ?", (*args, limit, offset),
++        )
++        return [self._row(row) for row in rows]
++
++    def change(self, task_id, revision, now, *, done=False, day=None):
++        with self.state.db as db:
++            if done:
++                sql, value = "done_at", int(now.timestamp())
++            else:
++                sql, value = "day", day.isoformat() if day else None
++            return bool(db.execute(
++                f"UPDATE untimed_tasks SET {sql}=?, revision=revision+1 "
++                "WHERE user_id=? AND id=? AND revision=? AND done_at IS NULL",
++                (value, self.uid, task_id, revision),
++            ).rowcount)
++
++    def plan(self, target, today):
++        self.materialize(today, datetime.now(self.state.settings.timezone))
++        rows = self.opened(through=target, limit=4) if target == today else self.opened(exact=target, limit=4)
++        if not rows:
++            return ""
++        lines = ["Дела без времени:"] + [
++            ("• Просрочено: " if task.day < target and target == today else "• ") + task.title
++            for task in rows[:3]
++        ]
++        lines.append("Весь список — /tasks.")
++        return "\n".join(lines)
++
++    def evening_enabled(self):
++        return self.state.db.execute(
++            "SELECT 1 FROM untimed_task_review WHERE user_id=?", (self.uid,)
++        ).fetchone() is not None
++
++    def toggle_evening(self, enabled):
++        with self.state.db as db:
++            if enabled:
++                db.execute("INSERT OR IGNORE INTO untimed_task_review VALUES (?)", (self.uid,))
++            else:
++                db.execute("DELETE FROM untimed_task_review WHERE user_id=?", (self.uid,))
++
++
++def parse_task(argument, today):
++    argument = " ".join(argument.split())
++    if not argument:
++        raise ValueError(HELP)
++    if _TIME.search(argument):
++        raise ValueError("Для точного времени или длительности используй /add. " + HELP)
++    first, _, tail = argument.partition(" ")
++    day = None
++    if first.lower() in _WORDS:
++        day = today + timedelta(days=_WORDS[first.lower()])
++        argument = tail
++    elif re.fullmatch(r"\d{4}-\d{2}-\d{2}", first):
++        try:
++            day = date.fromisoformat(first)
++        except ValueError as exc:
++            raise ValueError("Проверь дату. Пример: /task 2026-12-20 отправить смету.") from exc
++        argument = tail
++    if not argument or len(argument) > TITLE_LIMIT:
++        raise ValueError(f"Дай делу название до {TITLE_LIMIT} символов. " + HELP)
++    return argument, day
++
++
++def _tag(day, today):
++    if day is None:
++        return "Без даты"
++    if day < today:
++        return "Просрочено"
++    if day == today:
++        return "Сегодня"
++    if day == today + timedelta(days=1):
++        return "Завтра"
++    return day.strftime("%d.%m.%Y")
++
++
++class TaskChat:
++    def __init__(self, state):
++        self.tasks = Tasks(state)
++        self.tz = state.settings.timezone
++
++    async def command(self, message, cmd, argument):
++        from .agenda import reply
++
++        if cmd == "/tasks":
++            await self.listing(message)
++            return
++        if cmd == "/taskweekly" and not argument.strip():
++            await self.weekly_listing(message)
++            return
++        if cmd == "/taskreview":
++            value = argument.strip().lower()
++            if value not in {"вкл", "выкл"}:
++                await reply(message, "Вечерний разбор в 20:00 по твоему времени: "
++                            "/taskreview вкл или /taskreview выкл.")
++                return
++            self.tasks.toggle_evening(value == "вкл")
++            await reply(message, "Вечерний разбор включён. Для доставки нужен активный /start."
++                        if value == "вкл" else "Вечерний разбор выключен.")
++            return
++        if getattr(message, "forward_origin", None):
++            await reply(message, "Чтобы создать дело, отправь команду сам, не пересылай её. " + HELP)
++            return
++        now = message.date.astimezone(self.tz)
++        argument = " ".join(argument.split())
++        weekly = _WEEKLY.fullmatch(argument)
++        weekly_prefix = _WEEKLY_PREFIX.fullmatch(argument)
++        if weekly or weekly_prefix:
++            title, schedule = weekly.groups() if weekly else (weekly_prefix[2], weekly_prefix[1])
++            title = title.strip()
++            if not title or len(title) > TITLE_LIMIT or _TIME.search(title):
++                await reply(message, "Нужно название без времени, до 240 символов. " + WEEKLY_HELP)
++                return
++            weekday = _SCHEDULES[schedule.lower()]
++            created = self.tasks.add_weekly(title, weekday, message.message_id, now.date())
++            self.tasks.materialize(now.date(), now)
++            await reply(message, f"Добавила: {title} ({_ON[weekday]}). Повторы — /taskweekly."
++                        if created else "Это сообщение уже обработано. Повторы — /taskweekly.")
++            return
++        if cmd == "/taskweekly":
++            await reply(message, WEEKLY_HELP)
++            return
++        try:
++            title, day = parse_task(argument, now.date())
++        except ValueError as exc:
++            await reply(message, str(exc))
++            return
++        created = self.tasks.add(title, day, message.message_id, now)
++        await reply(message, f"Дело добавлено ({_tag(day, now.date()).lower()}): {title}\nСписок — /tasks."
++                    if created else "Это сообщение уже обработано. Список — /tasks.")
++
++    async def weekly_listing(self, message, page=0, prefix=""):
++        from .agenda import reply
++
++        rows = self.tasks.weekly(PAGE_SIZE + 1, page * PAGE_SIZE)
++        if page and not rows:
++            await self.weekly_listing(message, 0, prefix)
++            return
++        lines = ["Еженедельные дела"]
++        buttons = []
++        for i, (ident, title, weekday, active) in enumerate(rows[:PAGE_SIZE], 1):
++            lines.append(f"{i}. {title} ({_ON[weekday]})" + ("" if active else " · остановлено"))
++            row = []
++            if active:
++                row.append(InlineKeyboardButton(f"{i}. Остановить повтор", callback_data=f"todo:ws:{ident}"))
++            row.append(InlineKeyboardButton(f"{i}. Удалить серию", callback_data=f"todo:wx:{ident}"))
++            buttons.append(row)
++        if not rows:
++            lines.append(WEEKLY_HELP)
++        nav = []
++        if page:
++            nav.append(InlineKeyboardButton("Назад", callback_data=f"todo:wp:{page - 1}"))
++        if len(rows) > PAGE_SIZE:
++            nav.append(InlineKeyboardButton("Дальше", callback_data=f"todo:wp:{page + 1}"))
++        if nav:
++            buttons.append(nav)
++        await reply(message, (prefix + "\n\n" if prefix else "") + "\n".join(lines),
++                    InlineKeyboardMarkup(buttons) if buttons else None)
++
++    async def listing(self, message, page=0, prefix=""):
++        from .agenda import reply
++
++        now = datetime.now(self.tz)
++        today = now.date()
++        self.tasks.materialize(today, now)
++        rows = self.tasks.opened(limit=PAGE_SIZE + 1, offset=page * PAGE_SIZE)
++        if page and not rows:
++            await self.listing(message, 0, prefix)
++            return
++        lines = ["Дела без времени", *[f"{i}. [{_tag(task.day, today)}] {task.title}"
++                 for i, task in enumerate(rows[:PAGE_SIZE], 1)]]
++        keyboard = []
++        for i, task in enumerate(rows[:PAGE_SIZE], 1):
++            suffix = f"{task.id}:{task.revision}"
++            keyboard.append([
++                InlineKeyboardButton(f"{i}. Готово", callback_data=f"todo:d:{suffix}"),
++                InlineKeyboardButton("На сегодня", callback_data=f"todo:m:{suffix}:{today:%Y%m%d}"),
++                InlineKeyboardButton("На завтра", callback_data=f"todo:m:{suffix}:{today + timedelta(days=1):%Y%m%d}"),
++                InlineKeyboardButton("Удалить", callback_data=f"todo:x:{suffix}"),
++            ])
++        if not rows:
++            lines.append("Пока нет открытых дел. " + HELP)
++        nav = []
++        if page:
++            nav.append(InlineKeyboardButton("Назад", callback_data=f"todo:p:{page - 1}"))
++        if len(rows) > PAGE_SIZE:
++            nav.append(InlineKeyboardButton("Дальше", callback_data=f"todo:p:{page + 1}"))
++        if nav:
++            keyboard.append(nav)
++        await reply(message, (prefix + "\n\n" if prefix else "") + "\n".join(lines),
++                    InlineKeyboardMarkup(keyboard) if keyboard else None)
++
++    async def button(self, message, data):
++        from .agenda import reply
++
++        if weekly_delete := re.fullmatch(r"todo:(wx|wz):([a-f0-9]{32})", data):
++            action, ident = weekly_delete.groups()
++            title = self.tasks.rule_title(ident)
++            if action == "wx" and title:
++                await reply(message, f"Удалить серию «{title}»? Исчезнут и все созданные по ней дела.",
++                            InlineKeyboardMarkup([[
++                                InlineKeyboardButton("Удалить всю серию", callback_data=f"todo:wz:{ident}"),
++                                InlineKeyboardButton("Отмена", callback_data="todo:wp:0"),
++                            ]]))
++            elif action == "wz" and self.tasks.delete_weekly(ident):
++                await self.weekly_listing(message, prefix="Серия и её дела удалены.")
++            else:
++                await self.weekly_listing(message, prefix="Этот повтор уже недоступен.")
++            return
++        if task_delete := re.fullmatch(r"todo:(x|z):([a-f0-9]{32}):(\d{1,12})", data):
++            action, ident, revision_text = task_delete.groups()
++            revision = int(revision_text)
++            title = self.tasks.open_title(ident, revision)
++            if action == "x" and title:
++                await reply(message, f"Удалить только дело «{title}»? Если оно повторяется, серия останется.",
++                            InlineKeyboardMarkup([[
++                                InlineKeyboardButton("Удалить одно дело", callback_data=f"todo:z:{ident}:{revision}"),
++                                InlineKeyboardButton("Отмена", callback_data="todo:list"),
++                            ]]))
++            elif action == "z" and self.tasks.delete_one(ident, revision, datetime.now(self.tz)):
++                await self.listing(message, prefix="Дело удалено.")
++            else:
++                await self.listing(message, prefix="Это действие уже неактуально.")
++            return
++        if weekly_page := re.fullmatch(r"todo:wp:(\d{1,6})", data):
++            await self.weekly_listing(message, int(weekly_page[1]))
++            return
++        if weekly_stop := re.fullmatch(r"todo:ws:([a-f0-9]{32})", data):
++            stopped = self.tasks.stop_weekly(weekly_stop[1])
++            await self.weekly_listing(message, prefix="Повтор остановлен. Созданные дела остались в списке."
++                                      if stopped else "Этот повтор уже недоступен.")
++            return
++        if data == "todo:list":
++            await self.listing(message)
++            return
++        page = re.fullmatch(r"todo:p:(\d{1,6})", data)
++        if page:
++            await self.listing(message, int(page[1]))
++            return
++        match = re.fullmatch(r"todo:(d|m):([a-f0-9]{32}):(\d{1,12})(?::(\d{8}))?", data)
++        if not match:
++            return
++        action, ident, revision, day_string = match.groups()
++        now = datetime.now(self.tz)
++        try:
++            day = date.fromisoformat(day_string) if day_string else None
++        except ValueError:
++            return
++        if action == "m" and day not in (now.date(), now.date() + timedelta(days=1)):
++            await self.listing(message, prefix="Дата на старой кнопке уже неактуальна. Выбери новую.")
++            return
++        if action == "d" and day is not None:
++            return
++        ok = self.tasks.change(ident, int(revision), now, done=action == "d", day=day)
++        await self.listing(message, prefix=("Отметила как готовое." if action == "d" else "Перенесла дело.")
++                           if ok else "Это действие уже неактуально. Вот текущий список.")
+diff --git a/calendar_assistant_stage1/tests/test_tasks.py b/calendar_assistant_stage1/tests/test_tasks.py
+new file mode 100644
+index 0000000..0a8e15f
+--- /dev/null
++++ b/calendar_assistant_stage1/tests/test_tasks.py
+@@ -0,0 +1,239 @@
++from dataclasses import replace
++from datetime import datetime, time, timedelta
++from unittest.mock import AsyncMock
++
++from telegram import Update
++
++from calendar_assistant.service import AssistantService
++from calendar_assistant.tasks import Tasks
++from tests.test_conversation import BotHarness
++
++
++class TaskTests(BotHarness):
++    @property
++    def svc(self):
++        return self.app.post_init.__self__
++
++    def store(self, uid):
++        return Tasks(self.svc.session(self.svc.profile(uid)[0]).agenda.state)
++
++    def as_user(self, uid):
++        self.user = {**self.user, "id": uid}
++        self.chat = {"id": uid, "type": "private"}
++
++    def button(self, row, column):
++        return self.last("sendMessage")["reply_markup"]["inline_keyboard"][row][column]["callback_data"]
++
++    async def test_tasks_keep_calendar_intact_and_use_local_dates(self):
++        await self.send("/start")
++        await self.send("/add завтра 15:00–16:00 Конференция")
++        await self.click(self.button(0, 0))
++        calendar = self.svc.session(self.svc.profile(self.owner)[0]).agenda.calendar
++        before = calendar.export()
++        await self.send("/task купить лампу")
++        await self.send("Запиши в список дел завтра отправить смету")
++        self.ai.interpret.assert_not_awaited()
++        rows = self.store(self.owner).opened()
++        self.assertEqual([(t.title, t.day) for t in rows], [
++            ("отправить смету", self.tomorrow), ("купить лампу", None)])
++        await self.send("/tomorrow")
++        self.assertIn("отправить смету", self.last("sendMessage")["text"])
++        self.assertNotIn("купить лампу", self.last("sendMessage")["text"])
++        self.assertEqual(calendar.export(), before)
++        self.assertIn("Конференция".encode(), before)
++        await self.send("/task сегодня в 13:15 встреча")
++        self.assertIn("/add", self.last("sendMessage")["text"])
++        self.assertEqual(len(self.store(self.owner).opened()), 2)
++
++    async def test_owner_scope_replays_and_restart(self):
++        alice, bob = self.owner, self.owner + 2
++        await self.send("/start")
++        msg = self.message("/task личная смета", self.user)
++        msg["entities"] = [{"type": "bot_command", "offset": 0, "length": 5}]
++        for _ in range(2):
++            await self.app.process_update(Update.de_json({"update_id": 781, "message": msg}, self.app.bot))
++        await self.send("/forget")
++        await self.send("/tasks")
++        done = self.button(0, 0)
++        defer = self.button(0, 2)
++        self.assertEqual(len(self.store(alice).opened()), 1)
++        self.as_user(bob)
++        await self.send("/start")
++        own = {**msg, "from": self.user, "chat": self.chat, "text": "/task дело второго"}
++        await self.app.process_update(Update.de_json({"update_id": 782, "message": own}, self.app.bot))
++        await self.click(done)
++        self.assertNotIn("личная смета", self.last("sendMessage")["text"])
++        self.assertIn("дело второго", self.last("sendMessage")["text"])
++        self.assertEqual(len(self.store(alice).opened()), 1)
++        self.as_user(alice)
++        await self.click(defer)
++        self.assertEqual(self.store(alice).opened()[0].day, self.tomorrow)
++        await self.click(done)
++        self.assertEqual(len(self.store(alice).opened()), 1)
++        await self.click(self.button(0, 0))
++        self.assertEqual(self.store(alice).opened(), [])
++        again = AssistantService(self.settings)
++        self.addCleanup(again.store.close)
++        fresh = Tasks(again.session(again.profile(bob)[0]).agenda.state)
++        self.assertEqual([task.title for task in fresh.opened()], ["дело второго"])
++        self.assertEqual(Tasks(again.session(again.profile(alice)[0]).agenda.state).opened(), [])
++
++    async def test_evening_opt_in_no_calendar_no_duplicate_across_restart(self):
++        await self.send("/start")
++        await self.send("/task сегодня личная смета")
++        profile = replace(self.svc.profile(self.owner)[0], morning_time=None, reminder_minutes=0)
++        worker = self.svc.session(self.svc.profile(self.owner)[0]).reminders
++        worker.settings = profile
++        worker.calendar = AsyncMock()
++        evening = datetime.combine(self.now.date(), time(20), profile.timezone)
++        before = len(self.outputs)
++        await worker.tick(self.app.bot, evening)
++        self.assertEqual(len(self.outputs), before)
++        await self.send("/taskreview вкл")
++        before = len(self.outputs)
++        await worker.tick(self.app.bot, evening - timedelta(minutes=1))
++        self.assertEqual(len(self.outputs), before)
++        await worker.tick(self.app.bot, evening)
++        await worker.tick(self.app.bot, evening + timedelta(seconds=30))
++        self.assertEqual(len(self.outputs), before + 1)
++        self.assertNotIn("личная смета", self.last("sendMessage")["text"])
++        worker.calendar.get_events.assert_not_called()
++        again = AssistantService(replace(self.settings, morning_time=None, reminder_minutes=0))
++        self.addCleanup(again.store.close)
++        await again.session(again.profile(self.owner)[0]).reminders.tick(self.app.bot, evening)
++        self.assertEqual(len(self.outputs), before + 1)
++        self.assertEqual(self.store(self.owner).opened()[0].day, self.now.date())
++
++    async def test_group_and_forwarded_command_are_not_accepted(self):
++        before = len(self.outputs)
++        self.chat = {"id": -123, "type": "group"}
++        await self.send("/tasks")
++        self.assertEqual(len(self.outputs), before)
++        self.as_user(self.owner)
++        msg = self.message("/task пересланное дело", self.user)
++        msg["entities"] = [{"type": "bot_command", "offset": 0, "length": 5}]
++        msg["forward_origin"] = {"type": "user", "date": msg["date"], "sender_user": self.bot_user}
++        await self.app.process_update(Update.de_json({"update_id": 783, "message": msg}, self.app.bot))
++        self.assertEqual(self.store(self.owner).opened(), [])
++
++    async def test_morning_prioritizes_dated_tasks_for_each_owner(self):
++        await self.send("/start")
++        await self.send("/task сегодня первая")
++        await self.send("/task сегодня вторая")
++        await self.send("/task сегодня третья")
++        await self.send("/task сегодня четвёртая")
++        await self.send("/task купить лампу")
++        await self.send("/task завтра будущая")
++        alice = self.owner
++        bob = alice + 2
++        self.as_user(bob)
++        await self.send("/start")
++        await self.send("/task сегодня только второго")
++        morning = datetime.combine(self.now.date(), time(8), self.settings.timezone)
++        for uid, expected, excluded in (
++            (alice, "первая", ["четвёртая", "купить лампу", "будущая", "только второго"]),
++            (bob, "только второго", ["первая"]),
++        ):
++            await self.svc.session(self.svc.profile(uid)[0]).reminders.tick(self.app.bot, morning)
++            sent = self.last("sendMessage")
++            self.assertEqual(sent["chat_id"], uid)
++            self.assertIn(expected, sent["text"])
++            for title in excluded:
++                self.assertNotIn(title, sent["text"])
++
++    async def test_weekly_occurrences_independent_across_weeks_restart_and_two_users(self):
++        alice, bob = self.owner, self.owner + 2
++        monday = self.now.date() - timedelta(days=self.now.weekday())
++        self.now = datetime.combine(monday, time(7), self.settings.timezone)
++        await self.send("/start")
++        msg = self.message("/task уборка кухни по понедельникам", self.user)
++        msg["entities"] = [{"type": "bot_command", "offset": 0, "length": 5}]
++        for _ in range(2):
++            await self.app.process_update(Update.de_json({"update_id": 801, "message": msg}, self.app.bot))
++        tasks = self.store(alice)
++        first = tasks.opened(exact=monday)
++        self.assertEqual(len(first), 1)
++        self.assertEqual(first[0].title, "уборка кухни")
++        self.assertTrue(tasks.change(first[0].id, first[0].revision, self.now, done=True))
++        tasks.materialize(monday, self.now)
++        self.assertFalse(tasks.opened())
++        await self.send("/taskweekly")
++        stop = self.button(0, 0)
++        self.as_user(bob)
++        await self.send("/start")
++        await self.send("/task каждую среду полить цветы")
++        await self.click(stop)
++        self.assertIn("полить цветы", self.last("sendMessage")["text"])
++        self.assertNotIn("уборка кухни", self.last("sendMessage")["text"])
++        self.assertEqual(len(tasks.weekly()), 1)
++        again = AssistantService(self.settings)
++        self.addCleanup(again.store.close)
++        worker = again.session(again.profile(alice)[0]).reminders
++        next_monday = monday + timedelta(days=7)
++        morning = datetime.combine(next_monday, time(8), self.settings.timezone)
++        await worker.tick(self.app.bot, morning)
++        self.assertIn("уборка кухни", self.last("sendMessage")["text"])
++        await worker.tick(self.app.bot, morning + timedelta(seconds=30))
++        after = self.store(alice).opened(exact=next_monday)
++        self.assertEqual(len(after), 1)
++        self.assertNotEqual(first[0].id, after[0].id)
++        self.assertEqual(self.store(bob).opened(exact=next_monday), [])
++        self.as_user(alice)
++        await self.click(stop)
++        await worker.tick(self.app.bot, morning + timedelta(days=7))
++        self.assertEqual(self.store(alice).opened(), after)
++
++    async def test_weekly_starts_on_chosen_day_and_does_not_backfill_offline_weeks(self):
++        monday = self.now.date() - timedelta(days=self.now.weekday())
++        tuesday = monday + timedelta(days=1)
++        self.now = datetime.combine(tuesday, time(21), self.settings.timezone)
++        await self.send("/start")
++        await self.send("Запиши в список дел уборка кухни по понедельникам")
++        tasks = self.store(self.owner)
++        self.assertFalse(tasks.opened())
++        tasks.materialize(tuesday + timedelta(days=3), self.now + timedelta(days=3))
++        self.assertFalse(tasks.opened())
++        later = monday + timedelta(days=28)
++        tasks.materialize(later, self.now + timedelta(days=27))
++        self.assertEqual([task.day for task in tasks.opened()], [later])
++        await self.send("/taskweekly уборка в 15:00 по понедельникам")
++        self.assertIn("название без времени", self.last("sendMessage")["text"])
++        self.assertEqual(len(tasks.weekly()), 1)
++
++    async def test_delete_one_occurrence_then_delete_series_with_confirmation(self):
++        alice, bob = self.owner, self.owner + 2
++        monday = self.now.date() - timedelta(days=self.now.weekday())
++        self.now = datetime.combine(monday, time(10), self.settings.timezone)
++        await self.send("/start")
++        await self.send("/taskweekly уборка кухни по понедельникам")
++        tasks = self.store(alice)
++        first = tasks.opened(exact=monday)[0]
++        await self.send("/tasks")
++        await self.click(self.button(0, 3))
++        self.assertIn("только дело", self.last("sendMessage")["text"])
++        confirm_one = self.button(0, 0)
++        self.assertEqual(tasks.opened(exact=monday), [first])
++        await self.click(confirm_one)
++        tasks.materialize(monday, self.now)
++        self.assertFalse(tasks.opened(exact=monday))
++        self.assertEqual(len(tasks.weekly()), 1)
++        next_monday = monday + timedelta(days=7)
++        tasks.materialize(next_monday, self.now + timedelta(days=7))
++        self.assertEqual(len(tasks.opened(exact=next_monday)), 1)
++        await self.send("/task отдельно от серии")
++        await self.send("/taskweekly")
++        await self.click(self.button(0, 1))
++        self.assertIn("все созданные", self.last("sendMessage")["text"])
++        confirm_all = self.button(0, 0)
++        self.as_user(bob)
++        await self.send("/taskweekly полить цветы по средам")
++        await self.click(confirm_all)
++        self.assertIn("полить цветы", self.last("sendMessage")["text"])
++        self.assertNotIn("уборка кухни", self.last("sendMessage")["text"])
++        self.assertEqual(len(tasks.weekly()), 1)
++        self.as_user(alice)
++        await self.click(confirm_all)
++        await self.click(confirm_all)
++        tasks.materialize(next_monday + timedelta(days=7), self.now + timedelta(days=14))
++        self.assertFalse(tasks.weekly())
++        self.assertEqual([task.title for task in tasks.opened()], ["отдельно от серии"])

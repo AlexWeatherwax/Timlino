@@ -32,6 +32,24 @@ class AssistantState:
                     scope TEXT NOT NULL, key TEXT NOT NULL, sent_at INTEGER NOT NULL,
                     PRIMARY KEY (scope, key)
                 );
+                CREATE TABLE IF NOT EXISTS untimed_tasks (
+                    user_id INTEGER NOT NULL, id TEXT NOT NULL, message_id INTEGER NOT NULL,
+                    title TEXT NOT NULL, day TEXT, created_at INTEGER NOT NULL, done_at INTEGER,
+                    revision INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(user_id,id), UNIQUE(user_id,message_id)
+                );
+                CREATE INDEX IF NOT EXISTS untimed_tasks_open ON untimed_tasks(user_id,done_at,day);
+                CREATE TABLE IF NOT EXISTS untimed_task_review (user_id INTEGER PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS weekly_task_rules (
+                    user_id INTEGER NOT NULL, id TEXT NOT NULL, message_id INTEGER NOT NULL,
+                    title TEXT NOT NULL, weekday INTEGER NOT NULL CHECK(weekday BETWEEN 0 AND 6),
+                    first_day TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY(user_id,id), UNIQUE(user_id,message_id)
+                );
+                CREATE TABLE IF NOT EXISTS weekly_task_occurrences (
+                    occurrence_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+                    rule_id TEXT NOT NULL, scheduled_day TEXT NOT NULL,
+                    UNIQUE(user_id,rule_id,scheduled_day)
+                );
                 CREATE TABLE IF NOT EXISTS profiles (
                     user_id INTEGER PRIMARY KEY, connected INTEGER NOT NULL, zone TEXT
                 );
@@ -185,20 +203,24 @@ class AssistantState:
         with self.db as db:
             db.execute("DELETE FROM drafts WHERE scope=? AND id=?", (self.scope, event_id))
 
+    def _delivery_scope(self, key: str) -> str:
+        return f"untimed:{self.settings.owner_telegram_id}" if key.startswith("task-review:") else self.scope
+
     def was_sent(self, key: str) -> bool:
         return self.db.execute("SELECT 1 FROM deliveries WHERE scope=? AND key=?",
-                               (self.scope, key)).fetchone() is not None
+                               (self._delivery_scope(key), key)).fetchone() is not None
 
     def mark_sent(self, key: str, now: datetime) -> None:
         with self.db as db:
             db.execute("INSERT OR IGNORE INTO deliveries VALUES (?, ?, ?)",
-                       (self.scope, key, int(now.timestamp())))
+                       (self._delivery_scope(key), key, int(now.timestamp())))
 
     def prune(self, now: datetime) -> None:
         cutoff = int((now - timedelta(days=7)).timestamp())
         with self.db as db:
             db.execute("DELETE FROM drafts WHERE scope=? AND end_at < ?", (self.scope, cutoff))
-            db.execute("DELETE FROM deliveries WHERE scope=? AND sent_at < ?", (self.scope, cutoff))
+            db.execute("DELETE FROM deliveries WHERE scope IN (?, ?) AND sent_at < ?",
+                       (self.scope, self._delivery_scope("task-review:"), cutoff))
 
     def close(self) -> None:
         if self._connection is not None:
