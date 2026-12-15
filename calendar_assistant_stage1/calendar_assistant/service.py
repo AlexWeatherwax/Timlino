@@ -9,13 +9,15 @@ from weakref import WeakValueDictionary
 from dataclasses import dataclass, replace
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from telegram import BotCommand, BotCommandScopeAllPrivateChats, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat,
+                      InlineKeyboardButton, InlineKeyboardMarkup, Update)
 from telegram.constants import ChatType
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from .agenda import CalendarHandlers, reply
 from .assistant_ai import AIUnavailable, LocalAI
+from .beta_requests import REQUEST, BetaRequests, request_button
 from .config import Settings
 from .conversation import action_button, respond, typing
 from .editor import Editor
@@ -23,6 +25,7 @@ from .errors import CalendarError, ConfigError
 from .google_calendar import GoogleCalendarClient
 from .local_calendar import LocalCalendar
 from .local_chat import IMPORT_HELP, export_calendar, list_events, local_button, receive_calendar
+from .privacy import BETA_START, PRIVACY_REQUEST, denied_text, privacy_button, privacy_text
 from .reminders import Reminders
 from .state import AssistantState
 from .tasks import TaskChat
@@ -41,6 +44,7 @@ class AssistantService:
         self.base = base
         self.store = AssistantState(base)
         self.web = WebAuth(base)
+        self.beta = BetaRequests(self)
         self.ai = LocalAI(base.ai_model)
         self.warm_task = None
         self.voice_slots = asyncio.Semaphore(1)
@@ -72,7 +76,19 @@ class AssistantService:
                                                  Reminders(settings, calendar, state))
         return self.sessions[uid]
 
+    def admitted(self, uid: int) -> bool:
+        # OWNER_TELEGRAM_ID binds a legacy calendar; it grants no beta access.
+        return (not self.base.beta_mode or uid == self.beta.admin
+                or uid in self.base.beta_allowed_ids or (self.beta.admin is not None and self.beta.approved(uid)))
+
+    def user_lock(self, uid: int) -> asyncio.Lock:
+        return self.chat_locks.setdefault(uid, asyncio.Lock())
+
     async def activate(self, uid: int) -> None:
+        if not self.admitted(uid):
+            self.web.cancel(uid)
+            await self.retire(uid)
+            return
         settings, connected = self.profile(uid)
         paused = self.store.db.execute("SELECT alerts_paused FROM profiles WHERE user_id=?", (uid,)).fetchone()
         if (connected or settings.local_mode) and self.application is not None and not (paused and paused[0]):
@@ -94,7 +110,7 @@ class AssistantService:
         if self.base.oauth_redirect_uri:
             await self.web.start(application.bot.username)
         try:
-            await application.bot.set_my_commands([
+            commands = [
                 BotCommand("today", "План на сегодня"),
                 BotCommand("tomorrow", "План на завтра"),
                 BotCommand("add", "Добавить событие в календарь"),
@@ -104,7 +120,16 @@ class AssistantService:
                 BotCommand("tickets", "Мои билеты"),
                 BotCommand("ticket", "Добавить билет"),
                 BotCommand("help", "Все команды и настройки"),
-            ], scope=BotCommandScopeAllPrivateChats())
+                BotCommand("privacy", "Какие данные хранит бот"),
+                BotCommand("whoami", "Мой Telegram ID"),
+            ]
+            await application.bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
+            if self.beta.admin:
+                await application.bot.set_my_commands([
+                    BotCommand("requests", "Заявки и обращения"),
+                    BotCommand("betausers", "Участники беты и отзыв доступа"),
+                    *commands,
+                ], scope=BotCommandScopeChat(self.beta.admin))
         except TelegramError as exc:
             logging.getLogger(__name__).warning("Меню Telegram не обновлено (%s)", type(exc).__name__)
         ids = {row[0] for row in self.store.db.execute(
@@ -129,7 +154,7 @@ class AssistantService:
     def register(self, application: Application) -> None:
         application.add_handler(CommandHandler(
             ["start", "help", "connect", "disconnect", "timezone", "ticket", "tickets",
-             "today", "tomorrow", "add", "plan", "import", "export", "events", "stop", "forget", "task", "tasks", "taskreview", "taskweekly"], self.handle,
+             "today", "tomorrow", "add", "plan", "import", "export", "events", "stop", "forget", "task", "tasks", "taskreview", "taskweekly", "privacy", "whoami", "requests", "betausers"], self.handle,
         ))
         application.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO | filters.VOICE | (filters.TEXT & ~filters.COMMAND),
                                                self.handle))
@@ -219,10 +244,48 @@ class AssistantService:
                 await query.answer()
             return
         uid = user.id
+        head = [] if query else (message.text or "").strip().split(maxsplit=1)
+        cmd = head[0].partition("@")[0].lower() if head and not query else ""
+        if cmd == "/whoami":
+            await reply(message, f"Твой Telegram ID: {uid}.")
+            return
+        if cmd == "/privacy":
+            await reply(message, privacy_text(self.base.beta_contact, bool(self.beta.admin)),
+                        privacy_button() if self.beta.private_contact else None)
+            return
+        if query and isinstance(query.data, str) and query.data.startswith("beta:"):
+            if query.data in {REQUEST, PRIVACY_REQUEST}:
+                async with self.user_lock(uid):
+                    if query.data == PRIVACY_REQUEST:
+                        await self.beta.request_privacy(query, uid, context.bot)
+                    else:
+                        await self.beta.request(query, uid, context.bot)
+            else:
+                await self.beta.admin_button(query, message, uid, query.data, context.bot)
+            return
+        if cmd in {"/requests", "/betausers"}:
+            if uid == self.beta.admin:
+                await self.beta.listing(message, approved=cmd == "/betausers")
+                if cmd == "/requests":
+                    await self.beta.privacy_listing(message)
+            return
+        if not self.admitted(uid):
+            # Не открываем личное расписание, не скачиваем вложения и не вызываем ИИ.
+            if query:
+                await query.answer("Тимлино сейчас доступен только по приглашению.", show_alert=True)
+            elif self.beta.admin:
+                await self.beta.invite(message, uid)
+            elif cmd == "/start":
+                await reply(message, denied_text(uid, self.base.beta_contact))
+            return
         # Один человек может быстро нажать две кнопки. Другие чаты в это время
         # обслуживаются независимо, включая ожидание Google или Telegram.
-        lock = self.chat_locks.setdefault(uid, asyncio.Lock())
-        async with lock:
+        async with self.user_lock(uid):
+            # Повторно проверяем после ожидания: администратор мог отозвать доступ.
+            if not self.admitted(uid):
+                if query:
+                    await query.answer("Доступ отозван.", show_alert=True)
+                return
             try:
                 await self.private_chat(update, context, uid)
             except (AIUnavailable, CalendarError, ValueError) as exc:
@@ -361,7 +424,10 @@ class AssistantService:
                             "Потом можно просто сказать «Давай на час позже».\n\n"
                             "Билеты принимаю фотографией, файлом или текстом. "
                             "Перед записью в календарь покажу детали.\n\n"
-                            "/today — план на день · /tasks — дела без времени · /tickets — билеты · /help — команды")
+                            "/today — план на день · /tasks — дела без времени · /tickets — билеты · /help — команды"
+                            + (BETA_START if self.base.beta_mode else "\n/privacy — о данных")
+                            + ("\n\nТы администратор.\n/requests — заявки и обращения\n"
+                               "/betausers — участники и отзыв доступа" if uid == self.beta.admin else ""))
             elif cmd == "/help":
                 await agenda.help(update, context)
             elif cmd == "/today":

@@ -111,7 +111,7 @@ class FoodAndTicketTests(BotHarness):
                 {"action": "reply", "reply": "Привет, Лена!"},
                 {"action": "add", "day": self.tomorrow.isoformat(), "time": "16:00", "title": "прогулка"}])):
             await self.send("Меня зовут Лена")
-            await self.send("Хочу прогуляться после работы")
+            await self.send("Завтра хочу прогуляться после работы")
         self.assertIn("Добавить", self.last("sendMessage")["text"])
         self.assertEqual(svc.store.db.execute("SELECT COUNT(*) FROM local_events").fetchone()[0],0)
         self.assertGreater(svc.store.db.execute("SELECT COUNT(*) FROM conversations").fetchone()[0],0)

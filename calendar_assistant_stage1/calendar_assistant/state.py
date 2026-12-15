@@ -50,6 +50,14 @@ class AssistantState:
                     rule_id TEXT NOT NULL, scheduled_day TEXT NOT NULL,
                     UNIQUE(user_id,rule_id,scheduled_day)
                 );
+                CREATE TABLE IF NOT EXISTS beta_requests (
+                    user_id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL CHECK(status IN ('pending','approved','denied','revoked')),
+                    changed_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS privacy_requests (
+                    user_id INTEGER PRIMARY KEY, token TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS profiles (
                     user_id INTEGER PRIMARY KEY, connected INTEGER NOT NULL, zone TEXT
                 );

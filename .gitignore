@@ -1,0 +1,23 @@
+# Локальные настройки, ключи и данные участников
+.env
+.env.*
+!.env.example
+secrets/
+credentials*.json
+client_secret*.json
+token.json
+*.key
+*.pem
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.ics
+*.ical
+
+# Файлы Finder и локальные копии изменений
+.DS_Store
+/Timlino-*.patch

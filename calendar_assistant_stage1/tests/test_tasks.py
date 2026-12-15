@@ -39,7 +39,11 @@ class TaskTests(BotHarness):
         await self.send("/tomorrow")
         self.assertIn("отправить смету", self.last("sendMessage")["text"])
         self.assertNotIn("купить лампу", self.last("sendMessage")["text"])
-        self.assertEqual(calendar.export(), before)
+        # DTSTAMP отражает секунду экспорта. Все поля самих событий должны совпасть.
+        def contents(data):
+            return [line for line in data.splitlines() if not line.startswith(b"DTSTAMP:")]
+
+        self.assertEqual(contents(calendar.export()), contents(before))
         self.assertIn("Конференция".encode(), before)
         await self.send("/task сегодня в 13:15 встреча")
         self.assertIn("/add", self.last("sendMessage")["text"])

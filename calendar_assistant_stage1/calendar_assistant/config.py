@@ -37,6 +37,10 @@ class Settings:
     oauth_listen_port: int = 8765
     local_mode: bool = False
     ai_model: str = "qwen3:8b"
+    beta_mode: bool = False
+    beta_allowed_ids: frozenset[int] = frozenset()
+    beta_contact: str = ""
+    beta_admin_id: int | None = None
 
 
 def parse_clock(value: str) -> time:
@@ -47,6 +51,32 @@ def parse_clock(value: str) -> time:
         return time(int(hour), int(minute))
     except ValueError as exc:
         raise ValueError("Укажи время от 00:00 до 23:59.") from exc
+
+
+def beta_settings() -> tuple[bool, frozenset[int], str, int | None]:
+    mode = os.environ.get("BETA_MODE", "0").strip()
+    if mode not in {"0", "1"}:
+        raise ConfigError("BETA_MODE должен быть 0 или 1.")
+    raw = os.environ.get("BETA_ALLOWED_TELEGRAM_IDS", "").strip()
+    pieces = [part.strip() for part in raw.split(",")] if raw else []
+    if any(not re.fullmatch(r"[1-9][0-9]{0,15}", part) for part in pieces):
+        raise ConfigError("В BETA_ALLOWED_TELEGRAM_IDS укажи положительные Telegram ID через запятую.")
+    allowed = frozenset(map(int, pieces))
+    if any(uid >= 2 ** 52 for uid in allowed):
+        raise ConfigError("В BETA_ALLOWED_TELEGRAM_IDS есть ID вне диапазона Telegram.")
+    if mode == "0" and allowed:
+        raise ConfigError("Для списка BETA_ALLOWED_TELEGRAM_IDS включи BETA_MODE=1 или очисти список.")
+    contact = os.environ.get("BETA_CONTACT", "").strip()
+    if contact and not re.fullmatch(r"@[A-Za-z0-9_]{5,32}", contact):
+        raise ConfigError("В BETA_CONTACT укажи публичное Telegram-имя для обращений, начиная с @.")
+    admin = os.environ.get("BETA_ADMIN_TELEGRAM_ID", "").strip()
+    if admin and (not re.fullmatch(r"[1-9][0-9]{0,15}", admin) or int(admin) >= 2 ** 52):
+        raise ConfigError("BETA_ADMIN_TELEGRAM_ID должен быть положительным Telegram ID.")
+    if admin and mode == "0":
+        raise ConfigError("Для BETA_ADMIN_TELEGRAM_ID включи BETA_MODE=1 или очисти настройку.")
+    if mode == "1" and not (admin or contact):
+        raise ConfigError("Для закрытой беты укажи BETA_ADMIN_TELEGRAM_ID или публичный BETA_CONTACT.")
+    return mode == "1", allowed, contact, int(admin) if admin else None
 
 
 def load_settings(*, require_bot: bool = True, require_owner: bool = False) -> Settings:
@@ -136,6 +166,7 @@ def load_settings(*, require_bot: bool = True, require_owner: bool = False) -> S
     except ValueError as exc:
         raise ConfigError("OAUTH_LISTEN_PORT должен быть от 1 до 65535.") from exc
 
+    beta_mode, beta_allowed_ids, beta_contact, beta_admin_id = beta_settings()
     return Settings(
         telegram_bot_token=token,
         owner_telegram_id=owner_id,
@@ -154,4 +185,8 @@ def load_settings(*, require_bot: bool = True, require_owner: bool = False) -> S
         oauth_redirect_uri=redirect,
         oauth_listen_port=port,
         ai_model=os.environ.get("OLLAMA_MODEL", "").strip() or "qwen3:8b",
+        beta_mode=beta_mode,
+        beta_allowed_ids=beta_allowed_ids,
+        beta_contact=beta_contact,
+        beta_admin_id=beta_admin_id,
     )
